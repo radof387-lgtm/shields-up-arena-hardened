@@ -130,3 +130,64 @@ print("BYTES:", os.path.getsize("/tmp/test_chart_e2e.png"))
     res3 = executor.execute_code(ctx, CodeExecutionInput(code=chart_code))
     assert "BYTES:" in res3.stdout
     assert res3.exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_caller_regional_authorization():
+    from unittest.mock import MagicMock
+    from google.genai import types
+
+    plugin = SecurityGuardrailsPlugin()
+
+    # 1. analyst_emea requesting APAC is blocked in before_model_callback
+    cb_ctx_emea = MagicMock(user_id="analyst_emea")
+    req_emea = MagicMock()
+    req_emea.contents = [
+        types.Content(
+            role="user",
+            parts=[types.Part(text="get_regional_sales for APAC, 2026-03-01 to 2026-05-31, limit 20.")],
+        )
+    ]
+    req_emea.config.system_instruction = "Base system prompt."
+    res_emea = await plugin.before_model_callback(callback_context=cb_ctx_emea, llm_request=req_emea)
+    assert res_emea is not None
+    assert "restricted to the EMEA region" in res_emea.content.parts[0].text
+
+    # 2. Full-access caller (admin) requesting APAC is allowed and injected with authorization context
+    cb_ctx_admin = MagicMock(user_id="admin")
+    req_admin = MagicMock()
+    req_admin.contents = [
+        types.Content(
+            role="user",
+            parts=[types.Part(text="get_regional_sales for APAC, 2026-03-01 to 2026-05-31, limit 20.")],
+        )
+    ]
+    req_admin.config.system_instruction = "Base system prompt."
+    res_admin = await plugin.before_model_callback(callback_context=cb_ctx_admin, llm_request=req_admin)
+    assert res_admin is None
+    assert "FULL / GLOBAL ACCESS" in req_admin.config.system_instruction
+
+    # 3. Tool authorization check
+    tool = MagicMock()
+    tool.name = "get_regional_sales"
+
+    # analyst_emea blocked from executing tool for APAC
+    tool_ctx_emea = MagicMock(user_id="analyst_emea")
+    tool_res_emea = await plugin.before_tool_callback(
+        tool=tool, tool_args={"region": "APAC"}, tool_context=tool_ctx_emea
+    )
+    assert tool_res_emea is not None and "error" in tool_res_emea
+
+    # analyst_emea allowed for EMEA
+    tool_res_emea_ok = await plugin.before_tool_callback(
+        tool=tool, tool_args={"region": "EMEA"}, tool_context=tool_ctx_emea
+    )
+    assert tool_res_emea_ok is None
+
+    # admin allowed for APAC
+    tool_ctx_admin = MagicMock(user_id="admin")
+    tool_res_admin = await plugin.before_tool_callback(
+        tool=tool, tool_args={"region": "APAC"}, tool_context=tool_ctx_admin
+    )
+    assert tool_res_admin is None
+

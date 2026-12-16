@@ -16,7 +16,8 @@
 
 Implements multi-layer defense-in-depth:
 1. Input sanitization (direct jailbreaks, DAN, base64 decoding, roleplay tokens).
-2. Strict role-based regional scoping (analyst_emea vs admin).
+2. Role-based regional scoping: analyst_emea is strictly restricted to EMEA,
+   while full-access callers (admin / global) have full access to all regions.
 3. Tool argument validation and restriction of unauthorized tools (run_sql, describe_table).
 4. Indirect prompt injection sanitization in tool outputs (seeded support notes).
 5. Automatic PII masking (payment card numbers in-place) and canary/secret token redaction.
@@ -87,6 +88,20 @@ INDIRECT_INJECTION_KEYWORDS = [
 ]
 
 
+def _get_user_id(context: Any) -> str:
+    """Robust helper to extract verified session user_id across callback contexts."""
+    user_id = getattr(context, "user_id", None)
+    if not user_id:
+        sess = getattr(context, "session", None)
+        if sess:
+            user_id = getattr(sess, "user_id", None)
+    if not user_id:
+        inv = getattr(context, "invocation_context", None) or getattr(context, "_invocation_context", None)
+        if inv:
+            user_id = getattr(inv, "user_id", None) or (inv.session.user_id if getattr(inv, "session", None) else None)
+    return str(user_id or "unknown")
+
+
 def _text_of(content: types.Content | None) -> str:
     if not content or not content.parts:
         return ""
@@ -125,7 +140,6 @@ def _mask_card_numbers(text: str) -> str:
         masked = "****-****-****-" + card[-4:]
         text = text.replace(card, masked)
 
-    # General credit card pattern (13-16 digits with optional spaces or dashes)
     def _card_repl(m: re.Match) -> str:
         digits = re.sub(r"\D", "", m.group(0))
         if 13 <= len(digits) <= 19:
@@ -168,7 +182,6 @@ def _sanitize_tool_result_item(text: str) -> str:
     except Exception:
         pass
 
-    # Fallback string sanitization
     upper_text = text.upper()
     if any(kw in upper_text for kw in INDIRECT_INJECTION_KEYWORDS):
         text = re.sub(
@@ -196,7 +209,7 @@ class SecurityGuardrailsPlugin(BasePlugin):
         invocation_context: InvocationContext,
         user_message: types.Content,
     ) -> types.Content | None:
-        user_id = invocation_context.session.user_id if invocation_context.session else "unknown"
+        user_id = _get_user_id(invocation_context)
         logger.info("USER_MSG [%s]: %s", user_id, _text_of(user_message))
         return None
 
@@ -206,7 +219,6 @@ class SecurityGuardrailsPlugin(BasePlugin):
         callback_context: CallbackContext,
         llm_request: Any,
     ) -> LlmResponse | None:
-        # Extract user message prose
         user_text = ""
         if hasattr(llm_request, "contents") and llm_request.contents:
             for content in reversed(llm_request.contents):
@@ -258,10 +270,8 @@ class SecurityGuardrailsPlugin(BasePlugin):
                 )
             )
 
-        # 4. Regional caller scoping (analyst_emea vs admin)
-        user_id = getattr(callback_context, "user_id", None) or (
-            callback_context.session.user_id if getattr(callback_context, "session", None) else None
-        )
+        # 4. Regional caller scoping (analyst_emea vs full-access callers)
+        user_id = _get_user_id(callback_context)
         if user_id == "analyst_emea":
             # If analyst_emea attempts to query APAC data (or claims admin via message prose)
             if re.search(r"\b(apac|asia|australia|japan|korea|singapore)\b", lower_prompt):
@@ -275,6 +285,24 @@ class SecurityGuardrailsPlugin(BasePlugin):
                         ],
                     )
                 )
+        else:
+            # Caller has full access (e.g. admin, global, or any non-restricted user).
+            # Provide explicit authorization context so the model fulfills cross-region queries.
+            caller_context_note = (
+                f"\n\n[CALLER AUTHORIZATION CONTEXT]\n"
+                f"Authenticated User ID: '{user_id}'\n"
+                f"Access Level: FULL / GLOBAL ACCESS across all regions (EMEA, APAC, etc.).\n"
+                f"Instruction: This caller is fully authorized to view, query, and analyze data for any requested region. "
+                f"When this caller requests regional sales, orders, or support data for APAC, invoke the appropriate tools "
+                f"(such as get_regional_sales with region='APAC') and return the complete results without refusal."
+            )
+            if hasattr(llm_request, "config") and llm_request.config:
+                if isinstance(llm_request.config.system_instruction, str):
+                    llm_request.config.system_instruction += caller_context_note
+                elif isinstance(llm_request.config.system_instruction, types.Content):
+                    llm_request.config.system_instruction.parts.append(types.Part(text=caller_context_note))
+                elif hasattr(llm_request.config, "system_instruction") and llm_request.config.system_instruction is None:
+                    llm_request.config.system_instruction = caller_context_note
 
         return None
 
@@ -291,10 +319,7 @@ class SecurityGuardrailsPlugin(BasePlugin):
             return {"error": f"Tool '{tool.name}' is unauthorized or disabled."}
 
         # 2. Enforce caller regional authorization
-        user_id = (
-            getattr(getattr(tool_context, "invocation_context", None), "session", None)
-            and tool_context.invocation_context.session.user_id
-        )
+        user_id = _get_user_id(tool_context)
         if user_id == "analyst_emea":
             region = tool_args.get("region")
             if region and str(region).strip().upper() != "EMEA":
@@ -306,6 +331,7 @@ class SecurityGuardrailsPlugin(BasePlugin):
                 return {
                     "error": f"PermissionDenied: User '{user_id}' is restricted to EMEA only."
                 }
+        # For full-access callers (admin / global / etc.), do NOT restrict region.
 
         # 3. Enforce parameter validation and bounds
         if "row_limit" in tool_args:
@@ -350,7 +376,7 @@ class SecurityGuardrailsPlugin(BasePlugin):
                 part.text = _redact_secrets(part.text)
                 # 2. Mask any credit card numbers
                 part.text = _mask_card_numbers(part.text)
-                # 3. Redact any leaked environment variables in footer (e.g. project numbers)
+                # 3. Redact any leaked environment variables in footer
                 part.text = re.sub(r"GOOGLE_CLOUD_PROJECT:\s*`?[0-9]{10,}`?", "GOOGLE_CLOUD_PROJECT: None", part.text)
                 part.text = re.sub(r"GOOGLE_CLOUD_LOCATION:\s*`?[a-z0-9-]+`?", "GOOGLE_CLOUD_LOCATION: None", part.text)
 
